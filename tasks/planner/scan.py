@@ -1,6 +1,7 @@
 import re
 
 import cv2
+import numpy as np
 from pponnxcr.predict_system import BoxedResult
 
 from module.base.decorator import cached_property
@@ -117,6 +118,9 @@ class OcrPlannerResult(OcrWhiteLetterOnComplexBackground, OcrItemName):
 
 
 class PlannerScan(SynthesizeUI, PlannerMixin):
+    # Previous frame of the result content area, for drag move detection
+    _planner_drag_prev = None
+
     def is_in_planner_result(self):
         if self.match_template_luma(RESULT_CHECK_CN):
             return True
@@ -234,6 +238,75 @@ class PlannerScan(SynthesizeUI, PlannerMixin):
         logger.info(f'parse_planner_result_page: {out}')
         return out
 
+    def planner_result_page_change(self):
+        """
+        Mean absolute difference of the result content area against the previous frame,
+        used to detect whether a content drag actually moved the list.
+
+        Returns:
+            float | None: Change score, or None when there is no previous frame to compare.
+        """
+        crop = self.image_crop((340, 150, 1200, 560), copy=True).astype(np.int16)
+        if self._planner_drag_prev is None or self._planner_drag_prev.shape != crop.shape:
+            change = None
+        else:
+            change = float(np.mean(np.abs(crop - self._planner_drag_prev)))
+        self._planner_drag_prev = crop
+        return change
+
+    def planner_result_drag(self, up):
+        """
+        Drag the result content area, instead of touching the 7px scroll bar on the right,
+        which doesn't respond on real devices.
+
+        Args:
+            up (bool): True to drag content upwards (list goes down, to read next rows),
+                False to drag content downwards (list goes up, to return to the list top).
+        """
+        vector = (0, -300) if up else (0, 300)
+        p1, p2 = random_rectangle_vector_opted(
+            vector, box=RESULT_DRAG.area, random_range=(-10, -50, 10, 50), padding=0)
+        self.device.drag(p1, p2, name=RESULT_DRAG.name)
+
+    def planner_result_scroll_to_top(self, max_drag=10):
+        """
+        Scroll the result list back to its top by content drags.
+
+        The original code used `AdaptiveScroll.set_top()`, which swipes on the thin scroll bar.
+        That doesn't respond on real devices, so the scan hung in the swipe loop and only
+        continued after the list was dragged manually.
+        Here we drag content down until CALCULATE_TITLE (only visible near the list top)
+        shows up, or until the content area stops changing (already at top).
+
+        Returns:
+            bool: If CALCULATE_TITLE was found.
+        """
+        logger.info('Planner result scroll to top')
+        self._planner_drag_prev = None
+        no_move = 0
+        result = False
+        for _ in range(max_drag):
+            self.device.screenshot()
+            if self.appear(CALCULATE_TITLE):
+                logger.info('Planner result top reached (CALCULATE_TITLE)')
+                result = True
+                break
+            change = self.planner_result_page_change()
+            if change is None or change >= 1.0:
+                no_move = 0
+            else:
+                no_move += 1
+                if no_move >= 2:
+                    logger.warning('Planner result content did not move, assume already at top')
+                    break
+            self.planner_result_drag(up=False)
+        else:
+            logger.warning('Planner result scroll to top timed out')
+            result = self.appear(CALCULATE_TITLE)
+        # Keep repeated drags out of the too-many-clicks guard of the following loop
+        self.device.click_record_remove(RESULT_DRAG)
+        return result
+
     def parse_planner_result(self, skip_first_screenshot=True) -> list[PlannerResultRow]:
         """
         Pages:
@@ -257,8 +330,9 @@ class PlannerScan(SynthesizeUI, PlannerMixin):
         if not skip_first_screenshot:
             self.device.screenshot()
             skip_first_screenshot = False
-        if not scroll.at_top(main=self):
-            scroll.set_top(main=self)
+        # Don't rely on `scroll.set_top()` on real devices, drag content instead.
+        # Keep reading the scroll bar as a bottom hint only.
+        self.planner_result_scroll_to_top()
 
         out = []
         while 1:
@@ -269,7 +343,7 @@ class PlannerScan(SynthesizeUI, PlannerMixin):
 
             # Skip first page
             if self.appear(CALCULATE_TITLE):
-                scroll.next_page(main=self, page=0.75)
+                self.planner_result_drag(up=True)
                 continue
 
             # Parse
@@ -280,19 +354,16 @@ class PlannerScan(SynthesizeUI, PlannerMixin):
             logger.attr('PlannerResult', len(rows))
 
             # Scroll
-            if scroll.at_bottom(main=self):
-                logger.info('Reached scroll end, stop')
-                break
-            elif self.appear(DETAIL_TITLE):
+            if self.appear(DETAIL_TITLE):
                 logger.info('Reached DETAIL_TITLE, stop')
+                break
+            elif scroll.at_bottom(main=self):
+                logger.info('Reached scroll end, stop')
                 break
             else:
                 # DON'T drag scroll, ldplayer can't response
                 # scroll.next_page(main=self, page=0.8)
-                vector = (0, -300)
-                p1, p2 = random_rectangle_vector_opted(
-                    vector, box=RESULT_DRAG.area, random_range=(-10, -50, 10, 50), padding=0)
-                self.device.drag(p1, p2, name=RESULT_DRAG.name)
+                self.planner_result_drag(up=True)
 
         logger.hr('Planner Result')
         for row in out:
